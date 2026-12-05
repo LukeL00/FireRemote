@@ -14,6 +14,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.SecureRandom
 
 /**
  * Talks to a Fire TV Stick over Wi-Fi using ADB (port 5555).
@@ -36,6 +39,8 @@ class FireTvClient(private val context: Context) {
 
     // Fast path: a small program running on the Fire Stick that injects keys instantly
     @Volatile private var injector: AdbStream? = null
+    // Fastest path: a direct socket to the injector, skipping the ADB relay
+    @Volatile private var direct: Socket? = null
     private var injectorUnavailable = false
     // One thread for key sends so rapid presses always arrive in order
     private val keyDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
@@ -65,6 +70,18 @@ class FireTvClient(private val context: Context) {
 
     /** Send one Android key code (see Keys below). */
     suspend fun key(code: Int): Result<Unit> {
+        direct?.let { sock ->
+            val sent = withContext(keyDispatcher) {
+                runCatching {
+                    val out = sock.getOutputStream()
+                    out.write("$code\n".toByteArray())
+                    out.flush()
+                }.isSuccess
+            }
+            if (sent) return Result.success(Unit)
+            runCatching { sock.close() }
+            direct = null
+        }
         injector?.let { stream ->
             val sent = withContext(keyDispatcher) {
                 runCatching {
@@ -95,13 +112,18 @@ class FireTvClient(private val context: Context) {
             if (asset == null) { injectorUnavailable = true; return }
             asset.source().use { d.push(it, remote, 420 /* 0644 */, System.currentTimeMillis()) }
 
-            val stream = d.open("shell:CLASSPATH=$remote app_process / com.luke.fireremote.Injector")
+            val token = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+            val stream = d.open("shell:CLASSPATH=$remote app_process / com.luke.fireremote.Injector $token")
             val ready = CompletableDeferred<Boolean>()
+            var directPort = -1
             Thread {
                 try {
                     while (true) {
-                        val line = stream.source.readUtf8Line() ?: break
-                        if (line.trim() == "READY") ready.complete(true)
+                        val line = stream.source.readUtf8Line()?.trim() ?: break
+                        if (line.startsWith("READY")) {
+                            directPort = line.removePrefix("READY").trim().toIntOrNull() ?: -1
+                            ready.complete(true)
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -112,11 +134,47 @@ class FireTvClient(private val context: Context) {
 
             if (withTimeoutOrNull(5000) { ready.await() } == true) {
                 injector = stream
+                if (directPort > 0) openDirect(directPort, token)
             } else {
                 runCatching { stream.close() }
                 injectorUnavailable = true
             }
         }.onFailure { injectorUnavailable = true }
+    }
+
+    private fun openDirect(port: Int, token: String) {
+        runCatching { direct?.close() }
+        direct = null
+        val ip = host ?: return
+        runCatching {
+            val sock = Socket()
+            sock.tcpNoDelay = true
+            sock.keepAlive = true
+            sock.trafficClass = 0xB8 // DSCP "expedited forwarding": routers that honour it send it first
+            sock.connect(InetSocketAddress(ip, port), 2000)
+            sock.soTimeout = 2000
+            sock.getOutputStream().apply { write("$token\n".toByteArray()); flush() }
+            val reply = sock.getInputStream().bufferedReader().readLine()
+            sock.soTimeout = 0
+            if (reply == "OK") direct = sock else sock.close()
+        }
+    }
+
+    /** Round-trip time to the Fire Stick in ms, or null if it can't be measured. */
+    suspend fun ping(): Long? {
+        val sock = direct ?: return null
+        return withContext(keyDispatcher) {
+            runCatching {
+                sock.soTimeout = 2000
+                val start = System.nanoTime()
+                sock.getOutputStream().apply { write("P\n".toByteArray()); flush() }
+                // Read one line byte-by-byte so nothing is buffered away from later pings
+                val input = sock.getInputStream()
+                while (true) { val b = input.read(); if (b < 0) error("closed"); if (b == '\n'.code) break }
+                sock.soTimeout = 0
+                (System.nanoTime() - start) / 1_000_000
+            }.getOrNull()
+        }
     }
 
     /** Type text into whatever search box is focused on the TV. */
@@ -174,6 +232,8 @@ class FireTvClient(private val context: Context) {
         else open("shell:$cmd").use { it.source.readUtf8() }
 
     private fun closeQuietly() {
+        runCatching { direct?.close() }
+        direct = null
         runCatching { injector?.close() }
         injector = null
         runCatching { dadb?.close() }

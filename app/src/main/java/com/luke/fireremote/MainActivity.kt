@@ -3,6 +3,7 @@ package com.luke.fireremote
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -55,6 +56,26 @@ private val DisneyBlue = Color(0xFF0B2A6F)
 class MainActivity : ComponentActivity() {
     private val client get() = (application as RemoteApp).client
 
+    // Stops the phone's Wi-Fi power saving (which can hold packets back for 100ms+)
+    // while the remote is on screen. Released as soon as the app is in the background.
+    private val wifiLock by lazy {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                   else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        wm.createWifiLock(mode, "FireRemote:lowLatency").apply { setReferenceCounted(false) }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        runCatching { wifiLock.acquire() }
+    }
+
+    override fun onPause() {
+        runCatching { wifiLock.release() }
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Lets the Quick Settings tile open the remote over the lock screen
@@ -92,6 +113,16 @@ private fun RemoteScreen(client: FireTvClient) {
     var status by remember { mutableStateOf(Status.Disconnected) }
     var showSettings by remember { mutableStateOf(ip.isBlank()) }
     var showType by remember { mutableStateOf(false) }
+    var latencyMs by remember { mutableStateOf<Long?>(null) }
+
+    // Live round-trip time to the Fire Stick, refreshed every few seconds
+    LaunchedEffect(status) {
+        latencyMs = null
+        while (status == Status.Connected) {
+            latencyMs = client.ping()
+            delay(3000)
+        }
+    }
 
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 
@@ -149,7 +180,7 @@ private fun RemoteScreen(client: FireTvClient) {
             Spacer(Modifier.width(8.dp))
             Text(
                 when (status) {
-                    Status.Connected -> "Fire TV connected"
+                    Status.Connected -> latencyMs?.let { "Fire TV connected · $it ms" } ?: "Fire TV connected"
                     Status.Connecting -> "Connecting…"
                     Status.Disconnected -> "Not connected – tap to retry"
                 },
