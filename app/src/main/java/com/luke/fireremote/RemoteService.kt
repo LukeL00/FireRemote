@@ -30,7 +30,11 @@ class RemoteService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        val app = application as RemoteApp
+        if (intent?.action == ACTION_STOP || app.turnedOff) {
+            // Closing the notification switches the whole remote off
+            app.turnedOff = true
+            scope.launch { app.client.shutdown() }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -41,7 +45,6 @@ class RemoteService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        val app = application as RemoteApp
         if (app.savedIp.isNotBlank()) scope.launch { app.client.ensureConnected(app.savedIp) }
         return START_STICKY
     }
@@ -55,6 +58,11 @@ class RemoteService : Service() {
         private const val CHANNEL_ID = "remote"
         private const val NOTIFICATION_ID = 1
         const val ACTION_STOP = "com.luke.fireremote.STOP"
+
+        fun stop(context: Context) {
+            val i = Intent(context, RemoteService::class.java).setAction(ACTION_STOP)
+            runCatching { context.startService(i) }
+        }
 
         fun start(context: Context) {
             val i = Intent(context, RemoteService::class.java)
@@ -138,8 +146,8 @@ class RemoteService : Service() {
 class KeyReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val code = intent.getIntExtra(EXTRA_CODE, -1)
-        if (code < 0) return
         val app = context.applicationContext as RemoteApp
+        if (code < 0 || app.turnedOff) return
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {

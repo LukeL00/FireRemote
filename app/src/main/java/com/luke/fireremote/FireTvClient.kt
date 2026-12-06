@@ -242,6 +242,23 @@ class FireTvClient(private val context: Context) {
 
     fun close() = closeQuietly()
 
+    /**
+     * Fully switches the remote off: stops the helper on the Fire Stick and drops
+     * every connection, so nothing from this app is left running on the TV.
+     */
+    suspend fun shutdown() = withContext(Dispatchers.IO) {
+        lock.withLock {
+            dadb?.let { d ->
+                // Best effort: kill the helper directly too, in case closing the stream isn't enough
+                withTimeoutOrNull(1500) {
+                    runCatching { d.execShell("pkill -f com.luke.fireremote.Injector 2>/dev/null; true") }
+                }
+            }
+            closeQuietly()
+            packageCache.clear()
+        }
+    }
+
     object Keys {
         const val HOME = 3
         const val BACK = 4

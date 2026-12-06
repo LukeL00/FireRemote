@@ -113,6 +113,8 @@ private fun RemoteScreen(client: FireTvClient) {
     var status by remember { mutableStateOf(Status.Disconnected) }
     var showSettings by remember { mutableStateOf(ip.isBlank()) }
     var showType by remember { mutableStateOf(false) }
+    val app = context.applicationContext as RemoteApp
+    var turnedOff by remember { mutableStateOf(app.turnedOff) }
     var latencyMs by remember { mutableStateOf<Long?>(null) }
 
     // Live round-trip time to the Fire Stick, refreshed every few seconds
@@ -128,6 +130,8 @@ private fun RemoteScreen(client: FireTvClient) {
 
     fun connect() {
         if (ip.isBlank()) { showSettings = true; return }
+        turnedOff = false
+        app.turnedOff = false
         status = Status.Connecting
         scope.launch {
             client.ensureConnected(ip).fold(
@@ -145,10 +149,20 @@ private fun RemoteScreen(client: FireTvClient) {
     }
 
     // Auto-connect on launch
-    LaunchedEffect(Unit) { if (ip.isNotBlank()) connect() }
+    LaunchedEffect(Unit) { if (ip.isNotBlank() && !turnedOff) connect() }
+
+    fun turnOff() {
+        turnedOff = true
+        app.turnedOff = true
+        status = Status.Disconnected
+        RemoteService.stop(context)
+        scope.launch { client.shutdown() }
+        toast("Remote turned off")
+    }
 
     fun send(block: suspend () -> Result<Unit>) {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        if (turnedOff) { toast("Remote is off – tap Turn on at the top"); return }
         if (status != Status.Connected) { connect(); return }
         scope.launch {
             block().onFailure {
@@ -182,14 +196,19 @@ private fun RemoteScreen(client: FireTvClient) {
                 when (status) {
                     Status.Connected -> latencyMs?.let { "Fire TV connected · $it ms" } ?: "Fire TV connected"
                     Status.Connecting -> "Connecting…"
-                    Status.Disconnected -> "Not connected – tap to retry"
+                    Status.Disconnected -> if (turnedOff) "Remote off" else "Not connected – tap to retry"
                 },
                 color = Color.White.copy(alpha = 0.8f),
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f)
             )
-            if (status == Status.Disconnected) {
-                IconButton(onClick = { connect() }) { Icon(Icons.Default.Refresh, "Reconnect", tint = Color.White) }
+            if (turnedOff) {
+                TextButton(onClick = { connect() }) { Text("Turn on", color = Accent, fontWeight = FontWeight.Bold) }
+            } else {
+                if (status == Status.Disconnected) {
+                    IconButton(onClick = { connect() }) { Icon(Icons.Default.Refresh, "Reconnect", tint = Color.White) }
+                }
+                IconButton(onClick = { turnOff() }) { Icon(Icons.Default.PowerOff, "Turn remote off", tint = Color.White) }
             }
             IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Settings", tint = Color.White) }
         }
